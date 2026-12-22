@@ -21,8 +21,9 @@ generator's prompt:
 Two passage sources, both real (see the project's Claude-role-boundary principle --
 Claude only writes the Q/A shape, the fact always comes from a real passage):
 
-  --failing_cases: known-failing (question, passage) pairs from a qa_loop.py run
-    (default: test/runs/v2.jsonl), guaranteed included -- directly reinforces the
+  --failing_model: known-failing (question, passage) pairs -- the cases test_results.db
+    grades finetuning_grounding_failure (whitebox, --failing_policy) for that model
+    (default: KjeldChat v2, the run this slice was first built against), guaranteed included -- directly reinforces the
     demonstrated weak spots with several new, differently-phrased pairs per passage
     (never the original failing question verbatim, so this doesn't just teach the one
     memorized answer).
@@ -48,12 +49,14 @@ import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
+import sys
+
 import anthropic
 
 from generate_qa import load_wikipedia_passages
 
-DEFAULT_FAILING_CASES = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                      "..", "..", "test", "runs", "v2.jsonl")
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "test"))
+import results_db
 
 PROMPT_TEMPLATE = """Below is a passage of text. Write {n} factual question-and-answer pairs \
 grounded STRICTLY in this passage -- someone who has only read your Q&A pairs, not the \
@@ -114,20 +117,19 @@ def generate_pairs_for_passage(client, model, passage, pairs_per_passage, max_re
     ]
 
 
-def load_failing_passages(path):
-    """Pulls the unique real passages behind v2's finetuning_grounding_failure
-    cases -- deduped, since several failing questions can share the same passage."""
+def load_failing_passages(model_name, policy):
+    """Pulls the unique real passages behind a model's finetuning_grounding_failure
+    cases in test_results.db -- deduped, since several failing questions can share
+    the same passage."""
+    conn = results_db.connect()
     seen = set()
     passages = []
-    with open(path, encoding="utf-8") as f:
-        for line in f:
-            r = json.loads(line)
-            if r.get("classification") != "finetuning_grounding_failure":
-                continue
-            passage = r.get("context")
-            if passage and passage not in seen:
-                seen.add(passage)
-                passages.append(passage)
+    for _qid, _question, _answer, passage in results_db.cases_with_verdict(
+            conn, model_name, "finetuning_grounding_failure", "whitebox", policy):
+        if passage and passage not in seen:
+            seen.add(passage)
+            passages.append(passage)
+    conn.close()
     return passages
 
 
@@ -142,7 +144,10 @@ def main():
     parser.add_argument("--pairs_per_passage", type=int, default=2,
                          help="pairs per passage for the general wikipedia pool (volume/"
                               "generalization half) -- matches generate_qa.py's default")
-    parser.add_argument("--failing_cases", type=str, default=DEFAULT_FAILING_CASES)
+    parser.add_argument("--failing_model", type=str, default="KjeldChat v2",
+                         help="models.name in test/test_results.db whose grounding failures "
+                              "to reinforce")
+    parser.add_argument("--failing_policy", type=str, default="high_school")
     parser.add_argument("--model", type=str, default="claude-sonnet-5")
     parser.add_argument("--out", type=str,
                          default=os.path.join(os.path.dirname(__file__), "finetune_corpus_context_grounding.txt"))
@@ -157,8 +162,8 @@ def main():
     client = anthropic.Anthropic()
     rng = random.Random(args.seed)
 
-    failing_passages = load_failing_passages(args.failing_cases)
-    print(f"loaded {len(failing_passages)} unique known-failing passages from {args.failing_cases}")
+    failing_passages = load_failing_passages(args.failing_model, args.failing_policy)
+    print(f"loaded {len(failing_passages)} unique known-failing passages from {args.failing_model!r} ({args.failing_policy})")
 
     from tokenizers import Tokenizer
     from generate_qa import TOKENIZER_PATH

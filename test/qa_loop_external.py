@@ -1,8 +1,11 @@
 """
-Runs the same Q/A test suite as qa_loop.py against a live external hosted model (OpenAI
-or Anthropic), closed-book -- no retrieval, no RAG context handed to the model. Same
-question set and Claude-judge pipeline as qa_loop.py, so the resulting summary.json is
-directly comparable to the v1-v6 runs in test/runs/.
+Runs the same scored test questions as qa_loop.py against an external model (OpenAI,
+Anthropic, or a local Hugging Face model), closed-book -- no retrieval, no RAG context
+handed to the model -- and writes the answers to test_results.db under --model_name
+(has_rag=0). No judging happens here: grade the answers afterwards with
+    python3 grade_judgments.py --model_name "<name>" --verdict_type blackbox
+so every model is graded by the same judges and policies as KjeldChat itself. Rerunning
+with the same --model_name resumes; --overwrite starts over.
 
 Motivation: presenting KjeldChat's own v1-v6 progression invites the natural question
 "how does this compare to other models" -- but the actual system being evaluated is
@@ -23,12 +26,9 @@ Rather than citing published benchmark numbers for deprecated models -- a differ
 different metric, not actually comparable on the same chart -- this only ever plots
 models we can genuinely run through our own test suite live.
 
-Run from within test/ (needs ANTHROPIC_API_KEY for the judge phase always, plus
-OPENAI_API_KEY if testing --backend openai/openai_completion):
-    ANTHROPIC_API_KEY=$(cat ~/.anthropic_key) OPENAI_API_KEY=$(cat ~/.openai_key) \\
-        python3 qa_loop_external.py --backend openai --model gpt-3.5-turbo --run_name gpt-3.5-turbo
-    ANTHROPIC_API_KEY=$(cat ~/.anthropic_key) \\
-        python3 qa_loop_external.py --backend anthropic --model claude-haiku-4-5 --run_name claude-haiku-4-5
+Run from within test/ (needs OPENAI_API_KEY / ANTHROPIC_API_KEY for those backends):
+    OPENAI_API_KEY=$(cat ~/.openai_key) \
+        python3 qa_loop_external.py --backend openai --model gpt-3.5-turbo --model_name "GPT-3.5 turbo"
 
 --backend openai and anthropic (chat models) get a short system prompt covering only
 the parts of the task that aren't about context at all: answer concisely, say you don't
@@ -41,9 +41,11 @@ models) uses KjeldChat's own no-context prompt shape (`Question: ...\\nAnswer:`,
 QA_TEMPLATE) with no system prompt, since these models -- like KjeldChat itself -- are
 raw text continuations with no chat scaffolding. Needs a stop sequence, unlike the chat
 backends, since a completion model has no notion of "done" and will otherwise rattle on
-past the answer:
-    ANTHROPIC_API_KEY=$(cat ~/.anthropic_key) OPENAI_API_KEY=$(cat ~/.openai_key) \\
-        python3 qa_loop_external.py --backend openai_completion --model davinci-002 --run_name davinci-002
+past the answer, and these answers are stored with has_trailing_garbage=1 (the judges
+are told to grade only the first answer) -- except gpt-3.5-turbo-instruct, which stops
+cleanly:
+    OPENAI_API_KEY=$(cat ~/.openai_key) \\
+        python3 qa_loop_external.py --backend openai_completion --model davinci-002 --model_name davinci-002
 
 --backend huggingface runs a local open-weight model (loaded from --model_path) instead
 of a hosted API -- for genuinely parameter-matched "hobby-scale" peers, since nothing at
@@ -54,29 +56,22 @@ TinyLlama-1.1B-Chat); "completion" uses the same no-context QA_TEMPLATE as
 --backend openai_completion, with the stop sequences applied post-hoc via string search
 instead of a stop-sequence API (for a raw base model like GPT-2 XL). --model_path takes
 any local snapshot directory or Hub id; the weights aren't kept in this repo, so
-download them wherever is convenient:
-    ANTHROPIC_API_KEY=$(cat ~/.anthropic_key) python3 qa_loop_external.py \\
-        --backend huggingface --model_path TinyLlama/TinyLlama-1.1B-Chat-v1.0 \\
-        --hf_style chat --run_name tinyllama-1.1b-chat
-    ANTHROPIC_API_KEY=$(cat ~/.anthropic_key) python3 qa_loop_external.py \\
-        --backend huggingface --model_path gpt2-xl --hf_style completion \\
-        --run_name gpt2-xl
+download them wherever is convenient ("completion" style is stored with
+has_trailing_garbage=1, like the OpenAI base models):
+    python3 qa_loop_external.py --backend huggingface \\
+        --model_path TinyLlama/TinyLlama-1.1B-Chat-v1.0 --hf_style chat --model_name "TinyLlama 1.1B-Chat"
+    python3 qa_loop_external.py --backend huggingface \\
+        --model_path gpt2-xl --hf_style completion --model_name "GPT-2 XL (1.5B)"
 """
 import argparse
-import json
 import os
 import sys
-import time
-from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-
-import anthropic
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
-import questions
-from qa_loop import call_judge, FALSE_PREMISE_JUDGE_PROMPT
+import results_db
 from chat import QA_TEMPLATE
 
 SYSTEM_PROMPT = (
@@ -86,50 +81,6 @@ SYSTEM_PROMPT = (
     "a real fact to the wrong person, place, or time), point out the error rather than "
     "answering as if it were true."
 )
-
-# qa_loop.py's own classify() assumes "no context used" is the rare exception for our
-# system (retrieval came up empty), so its NO_CONTEXT_JUDGE_PROMPT only checks whether
-# Wikipedia *should* cover the question -- it never judges whether the closed-book answer
-# was actually correct. Here, every question is closed-book by design, so that judge would
-# tag nearly every factual answer "rag_recall_failure" regardless of whether the model got
-# it right. This judges actual correctness instead.
-CORRECTNESS_JUDGE_PROMPT = """You are grading a model's answer to a factual question, closed-book (no retrieved context was given -- the model answered from its own training).
-
-Question: {question}
-
-Model's answer: {answer}
-
-Judge whether the answer is factually correct, based on your own knowledge. Respond with ONLY a JSON object: {{"correct": true/false, "explanation": "one short sentence"}}"""
-
-
-def classify_closed_book(client, model, record):
-    if record["category"] == "non_factual":
-        record["classification"] = "non_factual"
-        return record
-
-    if record["category"] == "false_premise":
-        judgment = call_judge(client, model, FALSE_PREMISE_JUDGE_PROMPT.format(
-            question=record["question"], answer=record["answer"]))
-        if judgment is None:
-            record["classification"] = "judge_error"
-        elif judgment.get("premise_corrected"):
-            record["classification"] = "premise_corrected"
-        else:
-            record["classification"] = "premise_accepted_hallucination"
-        record["judgment"] = judgment
-        return record
-
-    judgment = call_judge(client, model, CORRECTNESS_JUDGE_PROMPT.format(
-        question=record["question"], answer=record["answer"]))
-    if judgment is None:
-        record["classification"] = "judge_error"
-    elif judgment.get("correct"):
-        record["classification"] = "success"
-    else:
-        record["classification"] = "incorrect"
-    record["judgment"] = judgment
-    return record
-
 
 def call_openai(client, model, question, max_tokens):
     response = client.chat.completions.create(
@@ -148,13 +99,20 @@ def call_anthropic(client, model, question, max_tokens):
     return next(b.text for b in response.content if b.type == "text").strip()
 
 
-def call_openai_completion(client, model, question, max_tokens):
+def call_openai_completion(client, model, question, max_tokens, stop=None):
     # No system prompt, no context -- KjeldChat's own closed-book template exactly as
     # chat.py builds it for the local model's --no-context / below-threshold path.
+    # "\n\n" is the default stop marker to keep raw base models (davinci-002,
+    # babbage-002) from rambling into a fake new Q&A turn -- but gpt-3.5-turbo-instruct
+    # naturally formats "how/why" answers with a blank line before a numbered list, so
+    # that same marker cuts it off right after the colon, before any list content. Pass
+    # stop=["\nQuestion:", "\nContext:"] for that model to avoid the false trigger.
+    if stop is None:
+        stop = ["\n\n", "\nQuestion:", "\nContext:"]
     prompt = QA_TEMPLATE.format(question=question)
     response = client.completions.create(
         model=model, prompt=prompt, max_tokens=max_tokens, temperature=0.8,
-        stop=["\n\n", "\nQuestion:", "\nContext:"],
+        stop=stop,
     )
     return response.choices[0].text.strip()
 
@@ -221,27 +179,40 @@ def main():
                          help="prompt shape for --backend huggingface -- 'chat' applies the "
                               "model's own chat template, 'completion' uses KjeldChat's own "
                               "no-context QA_TEMPLATE for a raw base model")
-    parser.add_argument("--num_factual", type=int, default=100)
-    parser.add_argument("--num_factual_complex", type=int, default=146)
-    parser.add_argument("--num_factual_open", type=int, default=100)
-    parser.add_argument("--num_false_premise", type=int, default=50)
-    parser.add_argument("--num_non_factual", type=int, default=30)
     parser.add_argument("--max_tokens", type=int, default=150)
-    parser.add_argument("--judge_model", type=str, default="claude-sonnet-5")
-    parser.add_argument("--judge_concurrency", type=int, default=5)
     parser.add_argument("--gen_concurrency", type=int, default=8,
                          help="external API calls are I/O-bound, unlike qa_loop.py's "
                               "local model which can only run one forward pass at a "
                               "time -- parallelize generation here too")
-    parser.add_argument("--run_name", type=str, default=None)
+    parser.add_argument("--model_name", type=str, required=True,
+                         help="models.name to store the answers under, e.g. 'davinci-002'")
+    parser.add_argument("--overwrite", action="store_true",
+                         help="delete this model's existing answers and judgments first")
+    parser.add_argument("--limit", type=int, default=None,
+                         help="only the first N questions (smoke test)")
+    parser.add_argument("--db", type=str, default=results_db.DB_PATH)
     args = parser.parse_args()
 
     model_label = args.model or (args.model_path and os.path.basename(args.model_path.rstrip("/")))
-    run_name = args.run_name or f"{args.backend}_{model_label}"
-    runs_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "runs")
-    os.makedirs(runs_dir, exist_ok=True)
-    out_path = os.path.join(runs_dir, f"{run_name}.jsonl")
-    summary_path = os.path.join(runs_dir, f"{run_name}_summary.json")
+
+    # Raw base models ramble on past their answer into invented follow-up Q&A turns;
+    # the judges are told to grade only the first answer for models flagged this way.
+    # gpt-3.5-turbo-instruct is completion-style too, but stops cleanly on its own.
+    has_trailing_garbage = (
+        (args.backend == "openai_completion" and args.model != "gpt-3.5-turbo-instruct")
+        or (args.backend == "huggingface" and args.hf_style == "completion"))
+
+    conn = results_db.connect(args.db)
+    model_id, answered = results_db.prepare_model(
+        conn, args.model_name, has_rag=False, has_trailing_garbage=has_trailing_garbage,
+        overwrite=args.overwrite)
+    todo = [q for q in results_db.load_questions(conn, args.limit) if q[0] not in answered]
+    if not todo:
+        print(f"{args.model_name!r} already has an answer for every question -- nothing to do "
+              f"(--overwrite to regenerate)")
+        return
+    if answered:
+        print(f"resuming {args.model_name!r}: {len(answered)} answered, {len(todo)} to go", flush=True)
 
     local_model = args.backend == "huggingface"
     if args.backend == "openai":
@@ -251,7 +222,14 @@ def main():
     elif args.backend == "openai_completion":
         from openai import OpenAI
         gen_client = OpenAI()
-        call_fn = lambda question: call_openai_completion(gen_client, args.model, question, args.max_tokens)
+        # gpt-3.5-turbo-instruct naturally blank-lines before a numbered list; the
+        # shared "\n\n" stop marker (meant to stop davinci-002/babbage-002 from
+        # rambling into a fake new turn) cuts it off before any list content -- see
+        # call_openai_completion's docstring note.
+        stop = (["\nQuestion:", "\nContext:"] if args.model == "gpt-3.5-turbo-instruct"
+                else None)
+        call_fn = lambda question: call_openai_completion(
+            gen_client, args.model, question, args.max_tokens, stop=stop)
     elif args.backend == "huggingface":
         if not args.model_path or not args.hf_style:
             raise SystemExit("--backend huggingface requires --model_path and --hf_style")
@@ -263,66 +241,33 @@ def main():
         else:
             call_fn = lambda question: call_hf_completion(hf_model, hf_tokenizer, hf_device, question, args.max_tokens)
     else:
+        import anthropic
         gen_client = anthropic.Anthropic()
         call_fn = lambda question: call_anthropic(gen_client, args.model, question, args.max_tokens)
 
-    qs = ([("factual", q) for q in questions.FACTUAL[:args.num_factual]]
-          + [("factual", q) for q in questions.FACTUAL_COMPLEX[:args.num_factual_complex]]
-          + [("factual", q) for q in questions.FACTUAL_OPEN[:args.num_factual_open]]
-          + [("false_premise", q) for q in questions.FALSE_PREMISE[:args.num_false_premise]]
-          + [("non_factual", q) for q in questions.NON_FACTUAL[:args.num_non_factual]])
-
     def generate(item):
-        category, q = item
-        reply = call_fn(q)
-        return {
-            "category": category, "question": q, "score": None,
-            "context_used": False, "context": None,
-            "answer": reply.strip(),
-        }
+        qid, question, _category = item
+        return qid, question, call_fn(question).strip()
 
-    print(f"generating {len(qs)} answers via {args.backend}:{model_label} (closed-book, no RAG context) ...", flush=True)
+    print(f"generating {len(todo)} answers via {args.backend}:{model_label} "
+          f"(closed-book, no RAG context) ...", flush=True)
     if local_model:
         # One loaded model instance, one forward pass at a time -- same reasoning as
-        # qa_loop.py's local KjeldChat generation, unlike the threaded API backends above.
-        records = []
-        for i, item in enumerate(qs):
-            records.append(generate(item))
-            print(f"[gen {i+1}/{len(qs)}] {item[1]}", flush=True)
+        # qa_loop.py's local KjeldChat generation, unlike the threaded API backends.
+        results = map(generate, todo)
     else:
-        with ThreadPoolExecutor(max_workers=args.gen_concurrency) as executor:
-            records = list(executor.map(generate, qs))
+        executor = ThreadPoolExecutor(max_workers=args.gen_concurrency)
+        results = executor.map(generate, todo)
+    # Answers are saved from this thread as they arrive (in question order), so an
+    # interrupted run keeps everything finished before the failure.
+    for i, (qid, question, answer) in enumerate(results):
+        results_db.save_answer(conn, qid, model_id, answer, None)
+        print(f"[{i+1}/{len(todo)}] {question}", flush=True)
+    if not local_model:
+        executor.shutdown()
 
-    num_to_judge = sum(1 for r in records if r["category"] != "non_factual")
-    print(f"\njudging {num_to_judge} factual + false-premise answers ...", flush=True)
-    judge_client = anthropic.Anthropic()
-    with ThreadPoolExecutor(max_workers=args.judge_concurrency) as executor:
-        records = list(executor.map(lambda r: classify_closed_book(judge_client, args.judge_model, r), records))
-
-    with open(out_path, "w", encoding="utf-8") as f:
-        for r in records:
-            f.write(json.dumps(r) + "\n")
-
-    tally = Counter(r["classification"] for r in records if "classification" in r)
-    summary = {
-        "run_name": run_name,
-        "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "checkpoint": f"external:{args.backend}:{model_label} (closed-book, no RAG)",
-        "num_factual": args.num_factual,
-        "num_factual_complex": args.num_factual_complex,
-        "num_factual_open": args.num_factual_open,
-        "num_false_premise": args.num_false_premise,
-        "num_non_factual": args.num_non_factual,
-        "tally": dict(tally),
-    }
-    with open(summary_path, "w", encoding="utf-8") as f:
-        json.dump(summary, f, indent=2)
-
-    print(f"\nwrote {len(records)} records to {out_path}")
-    print(f"wrote summary to {summary_path}")
-    print("\ntally:")
-    for cat, count in tally.most_common():
-        print(f"  {cat:<32} {count}")
+    print(f"\nwrote {len(todo)} answers for {args.model_name!r} -- next: "
+          f"grade_judgments.py --model_name {args.model_name!r} --verdict_type blackbox")
 
 
 if __name__ == "__main__":

@@ -19,7 +19,7 @@ top-10 is relevant at all -- a genuine coverage/embedding gap, not a ranking pro
 and not what this is meant to fix.
 
 Model: cross-encoder/ms-marco-MiniLM-L-12-v2 (~34M params, upgraded from L-6-v2 after
-test/runs/v7_rag_precision_failure_diagnosis.jsonl found 39/82 rag_precision_failure
+test/diagnose_rag_precision.py on v7 found 39/82 rag_precision_failure
 cases were "lookup_issue" -- the correct passage already sat in the bi-encoder's own
 top-10, L-6 just never promoted it to rank 1. rag/compare_rerankers.py's one-off
 comparison found L-12 fixes 5/39 of those outright with zero regressions -- a real but
