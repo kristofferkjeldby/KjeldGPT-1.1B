@@ -24,7 +24,10 @@ cases were "lookup_issue" -- the correct passage already sat in the bi-encoder's
 top-10, L-6 just never promoted it to rank 1. rag/compare_rerankers.py's one-off
 comparison found L-12 fixes 5/39 of those outright with zero regressions -- a real but
 modest gain, not a fix for the harder superlative-among-many-candidates cases (longest
-river, largest desert, etc.), which still landed at rank 2-5 even under L-12). Still
+river, largest desert, etc.), which still landed at rank 2-5 even under L-12). Briefly reverted to L-6 when a
+corrected single-judge pass put v7 on top, then kept: under the three-judge regrade in
+test/test_results.db (high_school, blackbox, same v7 weights throughout) v7 scores
+171/396, v8 (L-12) 177 and v9 (L-12 + temperature 0.3) 186. Still
 small enough to run fine on CPU, no ongoing API cost. Loaded from a local snapshot (see
 CROSS_ENCODER_MODEL_PATH), same offline-first reasoning as rag_retrieve.py's
 EMBED_MODEL_PATH: saved once via
