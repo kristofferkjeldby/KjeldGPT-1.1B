@@ -1,5 +1,6 @@
 """
-Diagnoses the "rag_precision_failure" cases from a qa_loop.py run: is the wrong-context
+Diagnoses one model's "rag_precision_failure" cases in test_results.db (its effective
+whitebox verdicts under --policy, read the same way the plot scripts read them): is the wrong-context
 problem a LOOKUP issue (a relevant passage exists in the corpus, just not ranked #1) or
 a DATA issue (nothing in the corpus is actually relevant, or the embedding model can't
 find it even broadening the search)?
@@ -18,12 +19,14 @@ among all 10 candidates, if any:
                            expect Wikipedia to cleanly answer this specific question
                            anyway -- a hard/edge-case question, not really a fixable
                            retrieval failure
-  rank1_reassessed_relevant -- this judge disagreed with qa_loop.py's original
-                           classification and found rank 1 itself relevant after all
+  rank1_reassessed_relevant -- this judge disagreed with the stored verdict and found
+                           rank 1 itself relevant after all
                            (rare judge-to-judge variance, not a real category)
 
+Results go to test/diagnostics/ (gitignored -- a diagnostic, not a result).
+
 Run from within test/ (needs ANTHROPIC_API_KEY):
-    ANTHROPIC_API_KEY=$(cat ~/.anthropic_key) python3 diagnose_rag_precision.py --run_name v6
+    ANTHROPIC_API_KEY=$(cat ~/.anthropic_key) python3 diagnose_rag_precision.py --model_name "KjeldChat v9"
 """
 import argparse
 import json
@@ -37,6 +40,7 @@ from concurrent.futures import ThreadPoolExecutor
 import anthropic
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "rag"))
+import results_db
 from rag_retrieve import Retriever
 from rag_rerank import Reranker
 
@@ -104,8 +108,10 @@ def classify(client, model, record, candidates):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--run_name", type=str, required=True,
-                         help="qa_loop.py run to pull cases from")
+    parser.add_argument("--model_name", type=str, required=True,
+                         help="models.name to pull cases from, e.g. 'KjeldChat v9'")
+    parser.add_argument("--policy", type=str, default="high_school")
+    parser.add_argument("--db", type=str, default=results_db.DB_PATH)
     parser.add_argument("--category", type=str, default="rag_precision_failure",
                          choices=["rag_precision_failure", "rag_recall_failure"],
                          help="which failure category to diagnose -- precision (context "
@@ -116,29 +122,29 @@ def main():
                               "rag_retrieve.py's DEFAULT_INDEX_DIR; override only if the run "
                               "being diagnosed used some other index")
     parser.add_argument("--top_k", type=int, default=10)
-    parser.add_argument("--rerank", action="store_true",
+    parser.add_argument("--rerank", action=argparse.BooleanOptionalAction, default=True,
                          help="rerank the top_k candidates with rag/rag_rerank.py's cross-encoder "
-                              "before judging -- pass this when diagnosing a run that was "
-                              "itself generated with qa_loop.py's --rerank, so the candidate "
-                              "order/scores here match what that run actually saw")
+                              "before judging, as qa_loop.py does by default -- pass --no-rerank "
+                              "when diagnosing a model generated with --no-rerank, so the "
+                              "candidate order/scores here match what that run actually saw")
     parser.add_argument("--judge_model", type=str, default="claude-sonnet-5")
     parser.add_argument("--judge_concurrency", type=int, default=5)
     parser.add_argument("--limit", type=int, default=None, help="only process the first N cases (smoke test)")
     args = parser.parse_args()
 
-    runs_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "runs")
-    in_path = os.path.join(runs_dir, f"{args.run_name}.jsonl")
-    out_path = os.path.join(runs_dir, f"{args.run_name}_{args.category}_diagnosis.jsonl")
-
-    records = []
-    with open(in_path) as f:
-        for line in f:
-            r = json.loads(line)
-            if r.get("classification") == args.category:
-                records.append(r)
+    conn = results_db.connect(args.db)
+    records = [{"question_id": qid, "question": q, "answer": a, "context": c}
+               for qid, q, a, c in results_db.cases_with_verdict(
+                   conn, args.model_name, args.category, "whitebox", args.policy)]
     if args.limit:
         records = records[:args.limit]
-    print(f"loaded {len(records)} {args.category} cases from {in_path}", flush=True)
+    print(f"loaded {len(records)} {args.category} cases for {args.model_name!r} "
+          f"({args.policy} policy)", flush=True)
+
+    out_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "diagnostics")
+    os.makedirs(out_dir, exist_ok=True)
+    slug = "".join(ch if ch.isalnum() else "_" for ch in args.model_name).strip("_")
+    out_path = os.path.join(out_dir, f"{slug}_{args.category}.jsonl")
 
     print("loading retriever ...", flush=True)
     retriever = Retriever(index_dir=args.index_dir) if args.index_dir else Retriever()

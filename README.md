@@ -62,7 +62,7 @@ of that is actually working. Four features, one shared architecture (`model.py`)
 │   │   ├── generate_false_premise_no_context_qa.py closed-book false-premise correction
 │   │   │                                           (grounded in rag/'s Vital passages)
 │   │   ├── generate_grounding_qa.py                targets demonstrated grounding
-│   │   │                                           failures (qa_loop.py's own results)
+│   │   │                                           failures (graded in test_results.db)
 │   │   │                                           with stricter, no-embellishment pairs
 │   │   ├── generate_discrimination_qa.py           targets value-selection failures --
 │   │   │                                           several questions per passage, each
@@ -123,35 +123,37 @@ of that is actually working. Four features, one shared architecture (`model.py`)
 │   │                           chat.py, chat_gui.py, rag/'s two retrieval modules
 │   └── build/                  (gitignored -- regenerate with build_space.py)
 │
-└── test/                       QA-loop evaluation harness -- classifies real chat.py
-    │                           answers (via chat.py's own retrieval + generation code
-    │                           paths) rather than guessing at quality by hand
-    ├── questions.py             factual/non-factual/complex-syntax/open-answer/
-    │                           false-premise test questions
-    ├── qa_loop.py               runs questions through chat.py's real pipeline (optionally
-    │                           with --rerank), judges each answer with Claude
-    │                           (relevance/correctness, not a source of the model's own
-    │                           knowledge -- see note below)
+└── test/                       evaluation harness -- generates real chat.py answers (via
+    │                           chat.py's own retrieval + generation code paths), then
+    │                           grades them with a judge panel rather than by hand
+    ├── test_results.db          the results: every scored question with its grading
+    │                           criteria, every model's answers (+ retrieved context),
+    │                           and every judge verdict -- the project's track record
+    ├── METHODOLOGY.md           how a verdict is settled: 3-judge panel -> Claude
+    │                           arbitration of splits -> manual corrections
+    ├── results_db.py            shared DB access for the scripts below
+    ├── questions.py             the question bank the DB's questions were loaded from
+    ├── generate_questions.py    generates additional test questions via Claude
+    ├── qa_loop.py               generates KjeldChat answers into the DB -- with live
+    │                           retrieval (default), no context (--context_mode none,
+    │                           the no-RAG ablation) or fixed contexts (override)
+    ├── qa_loop_external.py      generates external models' answers into the DB,
+    │                           closed-book (GPT-2 XL, TinyLlama, OpenAI models)
+    ├── grade_judgments.py       grades a model's answers, whitebox or blackbox, under
+    │                           both policies, with three self-hosted Llama 3.3 70B judges
+    ├── resolve_disagreements.py sends judge splits to Claude for a final verdict
+    ├── manual_review.py         spot-check game for catching wrong settled verdicts
+    ├── smoketest.py             invariant checks over the DB's verdicts
+    ├── audit_rag_relevance.py   one-off audit of grounding-failure verdicts
     ├── diagnose_rag_precision.py  deeper look at "wrong context" failures: is a
     │                           relevant passage in the corpus at all, just ranked
     │                           wrong (lookup issue -- what rag_rerank.py targets), or
     │                           genuinely missing (data/coverage issue)?
-    ├── generate_questions.py    generates additional test questions via Claude
-    ├── qa_loop_external.py      runs the same questions against external models
-    │                           (GPT-2 XL, TinyLlama, OpenAI completion models) closed-book,
-    │                           for a like-for-like baseline
-    ├── rejudge_blackbox.py      re-judges a whitebox run closed-book, so KjeldChat is
-    │                           graded on the same "question in, answer out" basis as
-    │                           the external models above
-    ├── plot_qa_loop.py          plots each category's count as a trend across runs --
-    │                           what moved between fixes, not a per-run snapshot
-    │                           (that's already readable in runs/<name>_summary.json)
-    ├── plot_model_comparison.py plots KjeldChat against the external baselines
-    ├── runs/                    one output per qa_loop.py run (jsonl + summary.json) --
-    │                           a track record for measuring progress across fixes
-    └── plots/                   qa_loop_trend.png + model_comparison.png -- tracked, not
-                                gitignored, for the same reason runs/ is: they are the
-                                project's results, not regenerable run artifacts
+    ├── plot_whitebox_trend.py   whitebox verdicts across v1-v9 -- *why* answers failed
+    ├── plot_blackbox_trend.py   blackbox verdicts across v1-v9
+    ├── plot_model_comparison.py KjeldChat against the external baselines
+    └── plots/                   the three charts above -- tracked, like the DB: they
+                                are the project's results, not regenerable run artifacts
 ```
 
 Claude's role in this project is deliberately bounded to three places: generating
@@ -167,32 +169,45 @@ bigger model's knowledge instead of its own from-scratch training.
 
 ![KjeldChat vs. external models](test/plots/model_comparison.png)
 
-426 questions -- 346 factual (plain lookups, complex syntax, open explanatory), 50
-false-premise, 30 non-factual -- run through every model and graded by the same Claude
-judge. This is a **blackbox** comparison: question in, answer out. KjeldChat's own
-retrieval is invisible here, exactly as it would be to someone testing seven unknown
-systems, and no external model is handed a retrieved passage. Handing them one would
-only measure "can a bigger model read context", which is the one part of the pipeline
-that isn't the point.
+396 scored questions -- 346 factual (plain lookups, complex syntax, open explanatory)
+and 50 false-premise -- answered by every model and graded by the same judges under the
+same policy (`high_school`: a wrong added detail fails an otherwise-correct answer; see
+`test/METHODOLOGY.md` for the grading pipeline). This is a **blackbox** comparison:
+question in, answer out. KjeldChat's own retrieval is invisible here, exactly as it
+would be to someone testing unknown systems, and no external model is handed a
+retrieved passage. Handing them one would only measure "can a bigger model read
+context", which is the one part of the pipeline that isn't the point.
 
-KjeldChat answers 150/426 correctly. It clears GPT-2 XL (53, at 1.5B params), TinyLlama
-1.1B-Chat (73) and babbage-002 (94), and lands below davinci-002 (191) and the GPT-3.5
-pair (298, 331). That is roughly where a 1.1B model trained for ~7.5 days on one GPU
-should land, and the ordering is the interesting part: the models it beats include one
-larger than it and one instruction-tuned at the same size.
+| Model | Correct (of 396) |
+|---|---:|
+| KjeldChat 1.1B, no RAG | 71 |
+| GPT-2 XL (1.5B) | 77 |
+| babbage-002 | 115 |
+| TinyLlama 1.1B-Chat | 117 |
+| **KjeldChat 1.1B + RAG (v9)** | **186** |
+| davinci-002 | 231 |
+| Llama 3.2 1B + KjeldChat's finetuning corpus and RAG | 256 |
+| GPT-3.5 turbo-instruct | 370 |
+| GPT-3.5 turbo | 384 |
+
+KjeldChat clears GPT-2 XL, babbage-002 and TinyLlama 1.1B-Chat, and lands below
+davinci-002 and the GPT-3.5 pair. Retrieval is most of that: the same finetuned model
+with retrieval switched off scores 71. The Llama 3.2 1B row puts a base model with
+~450x more pretraining under the identical finetuning corpus, recipe and RAG -- the gap
+to KjeldChat is the base model alone. (Its finetuning script has since been removed
+from this repo; its answers and verdicts stay in the DB.)
 
 False-premise handling is the weakest of its trained behaviors: of 50 questions
-embedding a false premise, KjeldChat explicitly corrects 5 and accepts 45 (inventing a
-supporting fact rather than flagging the error) -- weaker than davinci-002's 8/42 and
-TinyLlama's 6/44 at the same task. That behavior doesn't come from scale; it comes from
-~4,000 targeted training pairs (`finetune/data/generate_false_premise_*.py`), which
-help against a fully naive baseline but don't close the gap to models with a stronger
-pretrained prior to draw on.
+embedding a false premise, KjeldChat corrects 3 (TinyLlama 7, davinci-002 9, Llama 3.2
+1B 12). The ~4,000 targeted training pairs (`finetune/data/generate_false_premise_*.py`)
+teach the shape of a correction, but noticing a false premise needs the fact itself,
+and that is exactly what a 1.1B model has least room for.
 
-`test/plots/qa_loop_trend.png` tracks the whitebox view across v1-v7 -- the same runs
-split into *why* each answer failed (retrieval missed it, retrieved the wrong passage,
-or had the right passage and didn't use it), which is what actually drove each fix.
-Reproduce either chart with `test/plot_model_comparison.py` / `test/plot_qa_loop.py`.
+`test/plots/whitebox_trend.png` tracks the whitebox view across v1-v9 -- the same
+answers split into *why* each one failed (retrieval missed it, retrieved the wrong
+passage, or had the right passage and didn't use it), which is what drove each fix.
+Reproduce the charts with `test/plot_model_comparison.py`, `test/plot_whitebox_trend.py`
+and `test/plot_blackbox_trend.py`.
 
 ## Setup
 
@@ -218,6 +233,16 @@ python chat.py                  # talk to the finetuned model + RAG (Q/A format,
 python chat_gui.py              # same pipeline as chat.py, served as a browser chat UI
 ```
 
+Evaluating a new checkpoint (from within `test/`; the judges need the vLLM tunnel
+described in `grade_judgments.py`):
+```
+python3 qa_loop.py --model_name "KjeldChat v10" --checkpoint ../finetune/checkpoints/kjeldchat_v10.pt
+python3 grade_judgments.py --model_name "KjeldChat v10" --verdict_type whitebox
+python3 grade_judgments.py --model_name "KjeldChat v10" --verdict_type blackbox
+python3 resolve_disagreements.py      # settle judge splits
+python3 smoketest.py                  # invariant checks
+```
+
 ## What's not tracked
 
 `base/checkpoints/`, `finetune/checkpoints/`, `base/data/` corpus files,
@@ -233,7 +258,7 @@ the corpora, `rag/fetch_vital_articles.py` + `embed_passages.py` rebuild the pas
 index from the tracked `vital_level5_titles.txt`, and the two `*_train.py` scripts
 retrain the models. What is tracked is the source, the parameters
 (`BASE_PARAMS.md`/`FINETUNE_PARAMS.md`), and the full evaluation track record
-(`test/runs/`, `test/plots/`) -- about 7MB in total.
+(`test/test_results.db`, `test/plots/`) -- the DB is about 30MB.
 
 Model weights are published separately on Hugging Face rather than committed here:
 

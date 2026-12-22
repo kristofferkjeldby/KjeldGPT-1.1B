@@ -13,9 +13,11 @@
                         casual chat, self-referential/existential -- no right answer,
                         so hallucination here isn't scored as a failure
 
-Each run takes a prefix of each list (qa_loop.py's --num_* flags); the standard suite
-is 100/146/100/50/30 = 426 questions. Taking a prefix rather than a random sample keeps
-every run comparable to every earlier one in test/runs/.
+The standard suite is a prefix of each list: 100/146/100/50/30 = 426 questions. The 396
+scored ones (everything but NON_FACTUAL) are stored, with their grading criteria, in
+test_results.db's questions table, which is what qa_loop.py and qa_loop_external.py
+actually iterate over -- this file is the source they were loaded from. The 30
+non-factual questions have no right answer and are not stored or scored.
 
 Also used for retrieval-threshold calibration, but only via score distributions, not
 model answers -- so there's no test-set leakage for the answer-quality evaluation.

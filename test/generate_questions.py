@@ -7,7 +7,7 @@ Generates three additions to questions.py via Claude:
     misattributes a real fact (e.g. "When did Napoleon invade China?") -- the
     correct behavior is recognizing/correcting the false premise, not confabulating
     an answer to it. A genuinely distinct failure mode from ordinary grounding
-    failures, so qa_loop.py classifies these with a dedicated judge prompt.
+    failures, so grade_judgments.py grades these with a dedicated judge prompt.
   - 100 open-answer factual questions (explain/how/why -- "Why did the Roman Empire
     fall?", "How does photosynthesis work?", "Explain the causes of WWI") rather than
     single-fact lookups, testing grounding on multi-sentence, synthesized answers

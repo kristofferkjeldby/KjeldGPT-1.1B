@@ -46,13 +46,6 @@
 /finetune/checkpoints/
 /llama/checkpoints/
 
-# Llama SFT export -- reproducible from finetune/data/finetune_corpus_shuffled.txt via
-# llama/data/export_sft_data.py; the results (test/runs/llama_v1*) are tracked, this
-# derived data isn't.
-/llama/data/train.jsonl
-/llama/data/val.jsonl
-/llama/data/meta.json
-
 # Hugging Face Hub export -- pushed there directly, not to GitHub
 /base/hf_export/
 /finetune/hf_export/
@@ -65,6 +58,14 @@
 /base/insights/plots/
 /finetune/insights/logs/
 /finetune/insights/plots/
+
+# Test-suite working files -- the results themselves live in test/test_results.db
+# (tracked); these are a one-off audit's resume state, the manual-review session
+# logs, and diagnose_rag_precision.py's output.
+/test/audit_rag_relevance_state.json
+/test/game_review.txt
+/test/manual_review_log.txt
+/test/diagnostics/
 
 __pycache__/
 *.pyc

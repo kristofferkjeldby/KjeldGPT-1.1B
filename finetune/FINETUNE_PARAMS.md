@@ -337,15 +337,18 @@ Context -- so the bar was "does not degrade", not "must improve".
 
 ## Evaluation: blackbox vs. whitebox
 
-Two separate judges, both via Claude, over the same 426-question suite:
+Two separate verdicts on the same generated answers (`test/qa_loop.py` generates them,
+`test/grade_judgments.py` grades both views -- see `test/METHODOLOGY.md`; the per-round
+numbers in this file were recorded at the time, under the original single-pass Claude
+judge, which has since been replaced):
 
-- **Whitebox** (`test/qa_loop.py`) grades an answer against the specific Context it was
+- **Whitebox** grades an answer against the specific Context it was
   handed -- did it correctly and specifically use *that* passage. This is the diagnostic
   view: its failure categories (`rag_precision_failure`, `rag_recall_failure`,
   `finetuning_grounding_failure`) say which stage of the pipeline -- retrieval or
   generation -- a wrong answer belongs to, which is what deciding where the next round's
   effort goes needs.
-- **Blackbox** (`test/rejudge_blackbox.py`) re-judges the same generated answers against
+- **Blackbox** judges the same generated answers against
   real-world correctness instead, with no knowledge of what Context was retrieved. This
   is the promotion metric, since it's what a user actually experiences -- whether the
   final answer is right, not which internal category a wrong-but-context-mismatched
@@ -429,7 +432,7 @@ steps.
     saves. This is the one that gets kept.
 - Locally, each round's promoted checkpoint is downloaded and renamed to its run name --
   `checkpoints/kjeldchat_v4.pt`, `_v5.pt`, `_v6.pt`, `_v7.pt` -- so every tested
-  checkpoint stays on disk and reproducible against its `test/runs/` entry. `chat.py`,
+  checkpoint stays on disk and reproducible against its entry in `test/test_results.db`. `chat.py`,
   `chat_gui.py` and `test/qa_loop.py` name the current production one directly
   (`kjeldchat_v7.pt`); promoting a new run is a one-line change in each. Round 5's
   promoted checkpoint isn't `kjeldchat_best.pt` (lowest val loss) but a specific
@@ -459,8 +462,8 @@ python3 finetune_train.py --dropout 0.2 --peak_lr 1e-5 --patience 999999 \
 that checkpoint instead (training on a remote box, say), verify the copy by MD5 first --
 a run resumed from a different base is not comparable to the others, and nothing in the
 output will reveal that. After training, pick the promoted checkpoint by running
-`test/qa_loop.py` (and `test/rejudge_blackbox.py` for the decisive score) against each
-`kjeldchat_step<N>.pt` snapshot -- see "Checkpoint selection" above.
+`test/qa_loop.py` + `test/grade_judgments.py` (blackbox for the decisive score) against
+each `kjeldchat_step<N>.pt` snapshot -- see "Checkpoint selection" above.
 
 Round 4 (v4-v6), for reference -- pair-level split, patience-based stopping:
 

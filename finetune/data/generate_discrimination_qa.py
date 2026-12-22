@@ -3,7 +3,7 @@ Generates a value-discrimination slice of the finetune corpus, targeted at the s
 largest measured grounding failure in v6: the model copies a real value out of the
 Context, but the wrong one of several of the same type.
 
-The evidence (from test/runs/v6.jsonl's 97 finetuning_grounding_failure cases):
+The evidence (from v6's 97 finetuning_grounding_failure cases, as graded at the time):
 
   - Of the failures whose answer contained a year, 89% used a year that IS present in
     the Context -- only 9% fabricated one. The contexts offered a median of 3 distinct
@@ -152,8 +152,12 @@ def load_excluded_contexts(path):
     """The exact passages the test suite retrieved, so they can be kept out of training.
     Generating from these would let a v7 score better by having memorized the benchmark's
     own supporting passages rather than by learning to select values."""
-    if not path or not os.path.exists(path):
-        return set()
+    if not path:
+        return set()  # exclusion explicitly switched off with --exclude_contexts_from ""
+    if not os.path.exists(path):
+        # Silently skipping this would let benchmark passages leak into training.
+        raise SystemExit(f"exclusion file not found: {path} -- regenerate it, or pass "
+                         f'--exclude_contexts_from "" to deliberately train without it')
     excluded = set()
     with open(path, encoding="utf-8") as f:
         for line in f:

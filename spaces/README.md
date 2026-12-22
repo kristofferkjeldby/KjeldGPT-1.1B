@@ -43,19 +43,19 @@ This is a hobby project, and a 1.1B model is small. Calibrate accordingly:
   error rate is exactly what the project's evaluation harness measures.
 - **False premises are its least reliable trained behavior.** Correcting a wrong
   assumption instead of playing along was specifically trained, with ~4,000 targeted
-  pairs, but it still catches one only about 1 in 10 times — see the model card for
-  exact numbers.
+  pairs, but it still catches only 3 of 50 in testing — see the model card for exact
+  numbers.
 
-Graded blackbox against six other models on 426 questions, it answers 150 correctly —
-ahead of GPT-2 XL (53, and larger) and TinyLlama-1.1B-Chat (73, instruction-tuned at
-the same size), behind davinci-002 (191). Full numbers on the
+Graded blackbox against other models on 396 questions, it answers 186 correctly —
+ahead of GPT-2 XL (77, and larger), TinyLlama-1.1B-Chat (117, instruction-tuned at the
+same size) and babbage-002 (115), behind davinci-002 (231). Full numbers on the
 [model card](https://huggingface.co/kristofferkjeldby/KjeldChat-1.1B).
 
 ## How it works
 
 The question is embedded (`all-MiniLM-L6-v2`), matched against ~45k Wikipedia Vital
-Articles passages, and the top candidates are reranked by a cross-encoder. If the best
-passage clears a score threshold it's prepended as `Context:` before the question;
-otherwise the model answers closed-book. Generation streams token by token.
+Articles passages, and the top 10 candidates are reranked by a cross-encoder
+(`ms-marco-MiniLM-L-12-v2`). If the best passage clears a score threshold it's
+prepended as `Context:` before the question; otherwise the model answers closed-book. Generation streams token by token.
 
 Running on ZeroGPU — first request after the Space sleeps includes a cold start.
