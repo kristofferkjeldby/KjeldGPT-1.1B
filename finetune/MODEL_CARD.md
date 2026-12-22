@@ -20,7 +20,10 @@ a 1.1B-parameter GPT trained from scratch. It answers questions in a fixed
 `Question: ... / Answer: ...` format instead of continuing prose, and it is designed to
 answer **from a retrieved passage**, not from parametric memory.
 
-This repo holds checkpoint **v7**, the production checkpoint.
+This repo holds checkpoint **v7**, the production checkpoint. The evaluated production
+setup ("v9") is these weights with the repo's current retrieval and sampling defaults:
+an `ms-marco-MiniLM-L-12-v2` cross-encoder reranking the top 10 passages, temperature
+0.3, repetition penalty 1.1 -- what `chat.py` and the Space use.
 
 Source, RAG index builder, and evaluation harness:
 **https://github.com/kristofferkjeldby/KjeldGPT-1.1B**
@@ -113,29 +116,38 @@ a better Wikipedia match on sheer corpus volume. Full rationale:
 
 ## Evaluation
 
-426 questions — 346 factual, 50 false-premise, 30 non-factual — run through seven
-models and graded by the same judge. **Blackbox**: question in, answer out. KjeldChat's
-retrieval is invisible in the comparison and no external model was handed a passage.
+396 scored questions -- 346 factual (plain lookups, complex phrasing, open "how/why")
+and 50 false-premise -- answered by every model and graded by the same panel: three
+Llama 3.3 70B judges, with Claude settling disagreements and a manual review pass
+([`test/METHODOLOGY.md`](https://github.com/kristofferkjeldby/KjeldGPT-1.1B/blob/main/test/METHODOLOGY.md)).
+Policy `high_school`: a wrong added detail fails an otherwise-correct answer.
+**Blackbox**: question in, answer out. KjeldChat's retrieval is invisible in the
+comparison and no external model was handed a passage.
 
-| Model | Correct / 426 |
+| Model | Correct / 396 |
 |---|---|
-| gpt-3.5-turbo-instruct | 331 |
-| gpt-3.5-turbo | 298 |
-| davinci-002 | 191 |
-| **KjeldChat 1.1B** | **150** |
-| babbage-002 | 94 |
-| TinyLlama-1.1B-Chat | 73 |
-| GPT-2 XL (1.5B) | 53 |
+| GPT-3.5 turbo | 384 |
+| GPT-3.5 turbo-instruct | 370 |
+| Llama 3.2 1B + KjeldChat's finetuning corpus and RAG | 256 |
+| davinci-002 | 231 |
+| **KjeldChat 1.1B + RAG** | **186** |
+| TinyLlama-1.1B-Chat | 117 |
+| babbage-002 | 115 |
+| GPT-2 XL (1.5B) | 77 |
+| KjeldChat 1.1B, retrieval off | 71 |
 
-It clears a model larger than itself (GPT-2 XL) and an instruction-tuned model of the
-same size (TinyLlama), and lands below davinci-002.
+It clears a model larger than itself (GPT-2 XL), an instruction-tuned model of the same
+size (TinyLlama) and babbage-002, and lands below davinci-002. Retrieval is most of
+that: with it switched off, the same weights score 71. The Llama 3.2 1B row runs the
+identical finetuning corpus, recipe and RAG on a base model with ~450x more pretraining
+-- the gap is the base model alone.
 
 False-premise handling is its least reliable trained behavior: of 50 questions
-embedding a false premise, KjeldChat explicitly corrects 5 and accepts 45 (inventing a
-supporting fact rather than flagging the error) -- weaker than davinci-002's 8/42 and
-TinyLlama's 6/44 at the same task. The ~4,000 targeted training pairs
-(`finetune/data/generate_false_premise_*.py`) help against a fully naive baseline but
-don't close the gap to models with a stronger pretrained prior to draw on.
+embedding a false premise, KjeldChat corrects 3 and accepts 47 (inventing a supporting
+fact rather than flagging the error), against TinyLlama's 7, davinci-002's 9 and the
+Llama 3.2 1B variant's 12. The ~4,000 targeted training pairs
+(`finetune/data/generate_false_premise_*.py`) teach the shape of a correction, but
+spotting a false premise needs the fact itself -- what a 1.1B model has least room for.
 
 ## Intended use and limitations
 
